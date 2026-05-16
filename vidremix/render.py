@@ -1,0 +1,261 @@
+"""Compose the final 9:16 clip with ffmpeg: caption, logo, and outro card."""
+
+import array
+import subprocess
+from pathlib import Path
+
+from . import config
+from .download import SourceVideo
+from .text_image import MOUTH_SHAPES, render_caption, render_outro_card
+
+# Loudness boundaries (as a fraction of the clip's peak) between mouth shapes.
+# A frame below the first boundary is closed; each further boundary crossed
+# opens the mouth one shape wider. Length is len(MOUTH_SHAPES) - 1.
+_MOUTH_LEVELS = [0.10, 0.32, 0.62]
+
+# Shared encoder settings so the main clip and outro concat cleanly with -c copy.
+_VIDEO_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+               "-pix_fmt", "yuv420p", "-r", str(config.FPS)]
+_AUDIO_ARGS = ["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"]
+
+
+def _run(cmd: list[str]) -> str:
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"command failed ({proc.returncode}): {' '.join(cmd[:6])}...\n"
+            f"{proc.stderr.strip()[-1500:]}"
+        )
+    return proc.stdout
+
+
+def _has_audio(path: Path) -> bool:
+    out = _run([
+        "ffprobe", "-v", "error", "-select_streams", "a",
+        "-show_entries", "stream=index", "-of", "csv=p=0", str(path),
+    ])
+    return bool(out.strip())
+
+
+def _build_main(source: SourceVideo, caption_png: Path, logo: Path | None,
+                out_path: Path, start: float, length: float) -> None:
+    """9:16 blurred-fill conversion + caption overlay + optional logo.
+
+    The source is cut to a `length`-second segment starting at `start`.
+    """
+    w, h = config.WIDTH, config.HEIGHT
+    trim = ["-ss", str(start), "-t", str(length)]
+    inputs = [*trim, "-i", str(source.path), "-i", str(caption_png)]
+    next_idx = 2
+
+    logo_idx = None
+    if logo:
+        inputs += ["-i", str(logo)]
+        logo_idx = next_idx
+        next_idx += 1
+
+    has_audio = _has_audio(source.path)
+    if has_audio:
+        audio_map = ["-map", "0:a"]
+    else:
+        inputs += ["-f", "lavfi", "-i",
+                   "anullsrc=channel_layout=stereo:sample_rate=44100"]
+        audio_map = ["-map", f"{next_idx}:a"]
+        next_idx += 1
+
+    graph = (
+        f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+        f"crop={w}:{h},boxblur=40:1,setsar=1[bg];"
+        f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
+        f"[bg][fg]overlay=(W-w)/2:(H-h)/2[base];"
+        f"[base][1:v]overlay=(W-w)/2:{config.CAPTION_Y}[capped]"
+    )
+    last = "capped"
+    if logo_idx is not None:
+        graph += (
+            f";[{logo_idx}:v]scale=-1:{config.LOGO_HEIGHT}[logo];"
+            f"[capped][logo]overlay=(W-w)/2:H-h-{config.LOGO_BOTTOM_MARGIN}[withlogo]"
+        )
+        last = "withlogo"
+    graph += f";[{last}]fps={config.FPS},format=yuv420p[outv]"
+
+    _run([
+        "ffmpeg", "-y", *inputs,
+        "-filter_complex", graph,
+        "-map", "[outv]", *audio_map,
+        *_VIDEO_ARGS, *_AUDIO_ARGS,
+        "-shortest",
+        str(out_path),
+    ])
+
+
+def audio_duration(path: Path) -> float:
+    """Return the duration of an audio (or video) file in seconds."""
+    out = _run([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "csv=p=0", str(path),
+    ])
+    return float(out.strip() or 0.0)
+
+
+def _audio_envelope(audio_path: Path, fps: int) -> list[float]:
+    """Return a per-video-frame RMS loudness level for `audio_path`."""
+    sr = 16000
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(audio_path),
+         "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"],
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return []
+    samples = array.array("h")
+    raw = proc.stdout
+    samples.frombytes(raw[: len(raw) - len(raw) % 2])
+
+    per_frame = sr / fps
+    levels: list[float] = []
+    pos = 0.0
+    while int(pos) < len(samples):
+        chunk = samples[int(pos): int(pos + per_frame)]
+        if not chunk:
+            break
+        rms = (sum(s * s for s in chunk) / len(chunk)) ** 0.5
+        levels.append(rms)
+        pos += per_frame
+    return levels
+
+
+def _mouth_timeline(voice: Path, fps: int, total_seconds: int) -> list[int]:
+    """Per-frame mouth-shape indices (0 = closed) for the outro clip."""
+    n = round(total_seconds * fps)
+    levels = _audio_envelope(voice, fps)
+    peak = max(levels) if levels else 0.0
+    if peak <= 0:
+        return [0] * n
+
+    shapes: list[int] = []
+    for lv in levels:
+        frac = lv / peak
+        shapes.append(sum(1 for bound in _MOUTH_LEVELS if frac >= bound))
+
+    if len(shapes) < n:
+        shapes += [0] * (n - len(shapes))
+    return shapes[:n]
+
+
+def _write_mouth_concat(states: list[int], shape_pngs: list[Path],
+                        fps: int, work: Path) -> Path:
+    """Write an ffmpeg concat list picking a figure frame per mouth shape."""
+    runs: list[list] = []
+    for shape in states:
+        if runs and runs[-1][0] == shape:
+            runs[-1][1] += 1
+        else:
+            runs.append([shape, 1])
+
+    lines: list[str] = []
+    for shape, count in runs:
+        lines.append(f"file '{shape_pngs[shape].resolve()}'")
+        lines.append(f"duration {count / fps:.4f}")
+    # the concat demuxer ignores the final duration; repeat the last image
+    last_shape = runs[-1][0] if runs else 0
+    lines.append(f"file '{shape_pngs[last_shape].resolve()}'")
+
+    list_file = work / "mouth.txt"
+    list_file.write_text("\n".join(lines) + "\n")
+    return list_file
+
+
+def _build_outro(commentary: str, font_path: str, work: Path, seconds: int,
+                 voice: Path | None, footer: str | None,
+                 out_path: Path) -> None:
+    """Render the outro card (with the stick figure) as an N-second clip.
+
+    With `voice`, the figure's mouth animates to the narration audio; without
+    it, the card is silent and the figure's mouth stays closed.
+    """
+    w, h = config.WIDTH, config.HEIGHT
+
+    if voice is None:
+        png = render_outro_card(commentary, font_path, work / "outro.png",
+                                footer=footer, with_figure=True,
+                                mouth_shape=0)
+        _run([
+            "ffmpeg", "-y",
+            "-loop", "1", "-i", str(png),
+            "-f", "lavfi", "-i",
+            "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-t", str(seconds),
+            "-vf", f"scale={w}:{h},setsar=1",
+            *_VIDEO_ARGS, *_AUDIO_ARGS,
+            "-shortest",
+            str(out_path),
+        ])
+        return
+
+    # one outro card per mouth shape; the timeline picks between them
+    shape_pngs = [
+        render_outro_card(commentary, font_path, work / f"outro_m{s}.png",
+                          footer=footer, with_figure=True, mouth_shape=s)
+        for s in range(len(MOUTH_SHAPES))
+    ]
+    states = _mouth_timeline(voice, config.FPS, seconds)
+    list_file = _write_mouth_concat(states, shape_pngs, config.FPS, work)
+
+    _run([
+        "ffmpeg", "-y",
+        "-f", "concat", "-safe", "0", "-i", str(list_file),
+        "-i", str(voice),
+        "-vf", f"fps={config.FPS},scale={w}:{h},setsar=1",
+        "-af", "apad",
+        "-map", "0:v", "-map", "1:a",
+        *_VIDEO_ARGS, *_AUDIO_ARGS,
+        "-t", str(seconds),
+        str(out_path),
+    ])
+
+
+def _concat(parts: list[Path], out_path: Path, work: Path) -> None:
+    list_file = work / "concat.txt"
+    list_file.write_text("".join(f"file '{p.resolve()}'\n" for p in parts))
+    _run([
+        "ffmpeg", "-y",
+        "-f", "concat", "-safe", "0",
+        "-fflags", "+genpts",
+        "-i", str(list_file),
+        "-c", "copy",
+        str(out_path),
+    ])
+
+
+def build(source: SourceVideo, caption_text: str, commentary: str,
+          out_path: Path, font_path: str, logo: Path | None = None,
+          clip_start: float = 0.0, clip_length: float | None = None,
+          outro_seconds: int | None = None,
+          footer: str | None = None,
+          voice: Path | None = None) -> Path:
+    """Render the finished clip and return its path.
+
+    The source is cut to `clip_length` seconds starting at `clip_start`
+    (a random length if not given). `outro_seconds` defaults to the
+    commentary's reading time. `voice` is an optional narration audio file
+    the outro stick figure lip-syncs to.
+    """
+    work = source.path.parent
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if clip_length is None:
+        clip_length = config.random_clip_seconds()
+    if outro_seconds is None:
+        outro_seconds = config.outro_seconds_for(commentary)
+
+    caption_png = render_caption(caption_text, font_path, work / "caption.png")
+
+    main_clip = work / "main.mp4"
+    outro_clip = work / "outro.mp4"
+    _build_main(source, caption_png, logo, main_clip, clip_start, clip_length)
+    _build_outro(commentary, font_path, work, outro_seconds, voice, footer,
+                 outro_clip)
+    _concat([main_clip, outro_clip], out_path, work)
+
+    return out_path

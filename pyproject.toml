@@ -1,0 +1,21 @@
+[project]
+name = "vid-remixer"
+version = "0.1.0"
+description = "Re-caption popular videos into vertical engagement clips with an additive commentary outro."
+requires-python = ">=3.10"
+dependencies = [
+    "anthropic>=0.40",
+    "httpx>=0.27",
+    "Pillow>=10.0",
+    "yt-dlp>=2024.0",
+]
+
+[project.scripts]
+vidremix = "vidremix.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["vidremix"]
