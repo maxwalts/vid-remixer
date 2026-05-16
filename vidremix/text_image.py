@@ -110,17 +110,19 @@ def _draw_speaker(draw: ImageDraw.ImageDraw, w: int, h: int,
 
 def render_outro_card(commentary: str, font_path: str, out_path: Path,
                       footer: str | None = None, with_figure: bool = False,
-                      mouth_shape: int = 0) -> Path:
+                      mouth_shape: int = 0, font_size: int = 60) -> Path:
     """Render a full-frame outro card carrying the additive commentary.
 
-    When `with_figure` is set, a stick figure is drawn bottom-left; `mouth_shape`
-    picks its mouth shape so successive frames animate speech.
+    `commentary` is whatever text the card should show — the whole commentary,
+    or just the few words currently being narrated. When `with_figure` is set,
+    a stick figure is drawn bottom-left; `mouth_shape` picks its mouth shape so
+    successive frames animate speech.
     """
     w, h = config.WIDTH, config.HEIGHT
     img = Image.new("RGB", (w, h), (18, 18, 24))
     draw = ImageDraw.Draw(img)
 
-    font = ImageFont.truetype(font_path, 60)
+    font = ImageFont.truetype(font_path, font_size)
     max_text_w = w - 2 * 110
     lines = _wrap(draw, commentary, font, max_text_w)
 

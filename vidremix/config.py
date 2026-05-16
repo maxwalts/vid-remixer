@@ -9,7 +9,7 @@ TMP_DIR = ROOT / ".tmp"
 OUTPUT_DIR = ROOT / "output"
 
 # Caption generation
-DEFAULT_MODEL = "claude-sonnet-4-6"
+DEFAULT_MODEL = "claude-opus-4-7"
 
 # ElevenLabs text-to-speech: the outro narration spoken by the stick figure.
 # "George" is a default voice usable on free plans; "library" voices (e.g.
@@ -35,6 +35,11 @@ OUTRO_WORDS_PER_SECOND = 2.5   # comfortable on-screen reading pace (~150 wpm)
 OUTRO_PADDING_SECONDS = 1.5    # extra time to begin and finish reading
 OUTRO_MIN_SECONDS = 4
 OUTRO_MAX_SECONDS = 14
+
+# When narrated, the commentary is revealed a few words at a time in sync with
+# the speech rather than shown all at once.
+OUTRO_REVEAL_MAX_WORDS = 3     # words shown on screen at a time
+OUTRO_REVEAL_FONT_SIZE = 104   # larger type, since only a few words are shown
 
 
 DEFAULT_CLIP_COUNT = 3   # clips cut from different parts of each source video

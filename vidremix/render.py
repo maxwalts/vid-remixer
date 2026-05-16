@@ -6,11 +6,12 @@ from pathlib import Path
 
 from . import config
 from .download import SourceVideo
-from .text_image import MOUTH_SHAPES, render_caption, render_outro_card
+from .text_image import render_caption, render_outro_card
 
 # Loudness boundaries (as a fraction of the clip's peak) between mouth shapes.
 # A frame below the first boundary is closed; each further boundary crossed
-# opens the mouth one shape wider. Length is len(MOUTH_SHAPES) - 1.
+# opens the mouth one shape wider. Must have len(text_image.MOUTH_SHAPES) - 1
+# entries so the resulting shape index stays valid.
 _MOUTH_LEVELS = [0.10, 0.32, 0.62]
 
 # Shared encoder settings so the main clip and outro concat cleanly with -c copy.
@@ -143,25 +144,69 @@ def _mouth_timeline(voice: Path, fps: int, total_seconds: int) -> list[int]:
     return shapes[:n]
 
 
-def _write_mouth_concat(states: list[int], shape_pngs: list[Path],
+def _word_chunks(text: str, max_words: int) -> list[str]:
+    """Split `text` into chunks of up to `max_words`, breaking at punctuation."""
+    chunks: list[str] = []
+    current: list[str] = []
+    for word in text.split():
+        current.append(word)
+        ends_phrase = word[-1] in ".,!?;:—" if word else False
+        if len(current) >= max_words or ends_phrase:
+            chunks.append(" ".join(current))
+            current = []
+    if current:
+        chunks.append(" ".join(current))
+    return chunks or [""]
+
+
+def _chunk_timeline(chunks: list[str], audio_seconds: float, fps: int,
+                    n_frames: int) -> list[int]:
+    """Per-frame index into `chunks`, paced across the spoken audio.
+
+    Each chunk holds the screen for a slice of the narration proportional to
+    its length, so words appear roughly as they are spoken. Frames past the
+    narration (the trailing tail) hold the final chunk.
+    """
+    if not chunks:
+        return [0] * n_frames
+    weights = [max(1, len(c)) for c in chunks]
+    total = sum(weights)
+    ends: list[float] = []          # cumulative end fraction of each chunk
+    cum = 0
+    for wt in weights:
+        cum += wt
+        ends.append(cum / total)
+
+    audio_frames = max(1, round(audio_seconds * fps))
+    timeline: list[int] = []
+    for f in range(n_frames):
+        frac = min(1.0, (f + 0.5) / audio_frames)
+        ci = 0
+        while ci < len(ends) - 1 and frac > ends[ci]:
+            ci += 1
+        timeline.append(ci)
+    return timeline
+
+
+def _write_outro_concat(frames: list[tuple[int, int]],
+                        cards: dict[tuple[int, int], Path],
                         fps: int, work: Path) -> Path:
-    """Write an ffmpeg concat list picking a figure frame per mouth shape."""
+    """Write an ffmpeg concat list, collapsing equal (chunk, shape) frames."""
     runs: list[list] = []
-    for shape in states:
-        if runs and runs[-1][0] == shape:
+    for key in frames:
+        if runs and runs[-1][0] == key:
             runs[-1][1] += 1
         else:
-            runs.append([shape, 1])
+            runs.append([key, 1])
 
     lines: list[str] = []
-    for shape, count in runs:
-        lines.append(f"file '{shape_pngs[shape].resolve()}'")
+    for key, count in runs:
+        lines.append(f"file '{cards[key].resolve()}'")
         lines.append(f"duration {count / fps:.4f}")
     # the concat demuxer ignores the final duration; repeat the last image
-    last_shape = runs[-1][0] if runs else 0
-    lines.append(f"file '{shape_pngs[last_shape].resolve()}'")
+    lines.append(f"file '{cards[runs[-1][0]].resolve()}'")
 
-    list_file = work / "mouth.txt"
+    list_file = work / "outro_frames.txt"
     list_file.write_text("\n".join(lines) + "\n")
     return list_file
 
@@ -193,20 +238,31 @@ def _build_outro(commentary: str, font_path: str, work: Path, seconds: int,
         ])
         return
 
-    # one outro card per mouth shape; the timeline picks between them
-    shape_pngs = [
-        render_outro_card(commentary, font_path, work / f"outro_m{s}.png",
-                          footer=footer, with_figure=True, mouth_shape=s)
-        for s in range(len(MOUTH_SHAPES))
-    ]
-    states = _mouth_timeline(voice, config.FPS, seconds)
-    list_file = _write_mouth_concat(states, shape_pngs, config.FPS, work)
+    # Reveal the commentary a few words at a time, in sync with the narration.
+    # Each video frame is a (chunk, mouth-shape) pair; render one card per
+    # distinct pair and let the concat list place them on the timeline.
+    fps = config.FPS
+    n_frames = round(seconds * fps)
+    mouth = _mouth_timeline(voice, fps, seconds)
+    chunks = _word_chunks(commentary, config.OUTRO_REVEAL_MAX_WORDS)
+    chunk_idx = _chunk_timeline(chunks, audio_duration(voice), fps, n_frames)
+
+    frames = list(zip(chunk_idx, mouth))
+    cards: dict[tuple[int, int], Path] = {}
+    for ci, ms in set(frames):
+        card = work / f"outro_c{ci}_m{ms}.png"
+        render_outro_card(chunks[ci], font_path, card, footer=footer,
+                          with_figure=True, mouth_shape=ms,
+                          font_size=config.OUTRO_REVEAL_FONT_SIZE)
+        cards[(ci, ms)] = card
+
+    list_file = _write_outro_concat(frames, cards, fps, work)
 
     _run([
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0", "-i", str(list_file),
         "-i", str(voice),
-        "-vf", f"fps={config.FPS},scale={w}:{h},setsar=1",
+        "-vf", f"fps={fps},scale={w}:{h},setsar=1",
         "-af", "apad",
         "-map", "0:v", "-map", "1:a",
         *_VIDEO_ARGS, *_AUDIO_ARGS,
