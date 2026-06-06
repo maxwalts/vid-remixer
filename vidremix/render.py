@@ -10,7 +10,7 @@ from .text_image import render_caption, render_outro_card
 
 # Loudness boundaries (as a fraction of the clip's peak) between mouth shapes.
 # A frame below the first boundary is closed; each further boundary crossed
-# opens the mouth one shape wider. Must have len(text_image.MOUTH_SHAPES) - 1
+# opens the mouth one shape wider. Must have len(character.MOUTH_OPEN) - 1
 # entries so the resulting shape index stays valid.
 _MOUTH_LEVELS = [0.10, 0.32, 0.62]
 
@@ -211,15 +211,50 @@ def _write_outro_concat(frames: list[tuple[int, int]],
     return list_file
 
 
-def _build_outro(commentary: str, font_path: str, work: Path, seconds: int,
-                 voice: Path | None, footer: str | None,
-                 out_path: Path) -> None:
-    """Render the outro card (with the stick figure) as an N-second clip.
+def _build_outro_bg(source: SourceVideo, work: Path, start_after: float,
+                    seconds: int) -> Path:
+    """9:16 blurred-fill background for the outro.
 
-    With `voice`, the figure's mouth animates to the narration audio; without
-    it, the card is silent and the figure's mouth stays closed.
+    The clip stays on screen: this is the source video continuing on past the
+    clip's end. If the video ends before `seconds` are up, its last frame is
+    frozen to fill the rest.
     """
     w, h = config.WIDTH, config.HEIGHT
+    out = work / "outro_bg.mp4"
+    # never seek past the end; if the clip ended at the video's end this lands
+    # on the final moment and tpad simply freezes it.
+    seek = min(start_after, max(0.0, source.duration - 0.2))
+    graph = (
+        f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+        f"crop={w}:{h},boxblur=40:1,setsar=1[bg];"
+        f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
+        f"[bg][fg]overlay=(W-w)/2:(H-h)/2,"
+        f"tpad=stop_mode=clone:stop_duration={seconds},"
+        f"fps={config.FPS},format=yuv420p[v]"
+    )
+    _run([
+        "ffmpeg", "-y",
+        "-ss", f"{seek:.3f}", "-i", str(source.path),
+        "-filter_complex", graph,
+        "-map", "[v]", "-an",
+        *_VIDEO_ARGS, "-t", str(seconds),
+        str(out),
+    ])
+    return out
+
+
+def _build_outro(source: SourceVideo, commentary: str, font_path: str,
+                 work: Path, seconds: int, voice: Path | None,
+                 footer: str | None, start_after: float,
+                 out_path: Path) -> None:
+    """Render the outro: the commentary overlay composited on the clip footage.
+
+    The clip is left on screen — the source video continues past the clip's
+    end behind the commentary text and character. With `voice`, the figure's
+    mouth animates to the narration; without it, the card is silent.
+    """
+    w, h = config.WIDTH, config.HEIGHT
+    bg = _build_outro_bg(source, work, start_after, seconds)
 
     if voice is None:
         png = render_outro_card(commentary, font_path, work / "outro.png",
@@ -227,20 +262,23 @@ def _build_outro(commentary: str, font_path: str, work: Path, seconds: int,
                                 mouth_shape=0)
         _run([
             "ffmpeg", "-y",
+            "-i", str(bg),
             "-loop", "1", "-i", str(png),
             "-f", "lavfi", "-i",
             "anullsrc=channel_layout=stereo:sample_rate=44100",
-            "-t", str(seconds),
-            "-vf", f"scale={w}:{h},setsar=1",
+            "-filter_complex",
+            f"[1:v]scale={w}:{h},setsar=1[ov];"
+            f"[0:v][ov]overlay=format=auto[v]",
+            "-map", "[v]", "-map", "2:a",
             *_VIDEO_ARGS, *_AUDIO_ARGS,
-            "-shortest",
+            "-t", str(seconds),
             str(out_path),
         ])
         return
 
     # Reveal the commentary a few words at a time, in sync with the narration.
-    # Each video frame is a (chunk, mouth-shape) pair; render one card per
-    # distinct pair and let the concat list place them on the timeline.
+    # Each video frame is a (chunk, mouth-shape) pair; render one transparent
+    # overlay per distinct pair and let the concat list place them in time.
     fps = config.FPS
     n_frames = round(seconds * fps)
     mouth = _mouth_timeline(voice, fps, seconds)
@@ -260,11 +298,14 @@ def _build_outro(commentary: str, font_path: str, work: Path, seconds: int,
 
     _run([
         "ffmpeg", "-y",
+        "-i", str(bg),
         "-f", "concat", "-safe", "0", "-i", str(list_file),
         "-i", str(voice),
-        "-vf", f"fps={fps},scale={w}:{h},setsar=1",
+        "-filter_complex",
+        f"[1:v]fps={fps},scale={w}:{h},setsar=1[ov];"
+        f"[0:v][ov]overlay=format=auto[v]",
         "-af", "apad",
-        "-map", "0:v", "-map", "1:a",
+        "-map", "[v]", "-map", "2:a",
         *_VIDEO_ARGS, *_AUDIO_ARGS,
         "-t", str(seconds),
         str(out_path),
@@ -310,8 +351,8 @@ def build(source: SourceVideo, caption_text: str, commentary: str,
     main_clip = work / "main.mp4"
     outro_clip = work / "outro.mp4"
     _build_main(source, caption_png, logo, main_clip, clip_start, clip_length)
-    _build_outro(commentary, font_path, work, outro_seconds, voice, footer,
-                 outro_clip)
+    _build_outro(source, commentary, font_path, work, outro_seconds, voice,
+                 footer, clip_start + clip_length, outro_clip)
     _concat([main_clip, outro_clip], out_path, work)
 
     return out_path

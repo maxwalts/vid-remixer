@@ -28,7 +28,12 @@ def synthesize(text: str, out_path: Path) -> Path:
         json={
             "text": text,
             "model_id": config.ELEVENLABS_MODEL,
-            "voice_settings": {"stability": 0.5, "similarity_boost": 0.75},
+            "voice_settings": {
+                "stability": 0.5,
+                "similarity_boost": 0.75,
+                "style": 0.6,        # 60% style exaggeration
+                "speed": 1.15,       # 1.15x narration pace
+            },
         },
         timeout=120.0,
     )

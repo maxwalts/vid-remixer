@@ -1,12 +1,14 @@
 """vidremix command-line entry point."""
 
 import argparse
+import random
 import re
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 
-from . import caption, config, download, render, tts
+from . import caption, config, download, render, transcribe, tts
 
 
 def slugify(title: str) -> str:
@@ -71,6 +73,18 @@ def _render_clip(source: download.SourceVideo, start: float, length: float,
     strategy, hook_text = _pick_hook(caps, args.strategy, args.yes)
     commentary = _confirm_commentary(caps.commentary, args.yes)
 
+    # For a long source only window audio was downloaded; now that a moment is
+    # chosen, fetch just that moment's video (plus a tail for the outro). The
+    # fetched clip is standalone, so it is rendered from offset 0.
+    render_source, clip_start, clip_length = source, start, length
+    if source.plan is not None:
+        print("Fetching clip video for the chosen moment ...")
+        clip_video = download.fetch_clip(source.plan, start, length,
+                                         source.path.parent, index)
+        render_source = replace(source, path=clip_video, plan=None,
+                                duration=render.audio_duration(clip_video))
+        clip_start, clip_length = 0.0, length
+
     voice_path = None
     if not args.no_voice:
         try:
@@ -82,8 +96,10 @@ def _render_clip(source: download.SourceVideo, start: float, length: float,
                   f"the stick figure will be silent", file=sys.stderr)
 
     if voice_path is not None:
-        # the outro must last the full narration, plus a short tail
-        outro_seconds = int(round(render.audio_duration(voice_path))) + 1
+        # the outro must last the full narration, then hold the final card a
+        # beat so the loop point reads as a clean, deliberate cut
+        outro_seconds = (int(round(render.audio_duration(voice_path)))
+                         + config.OUTRO_HOLD_SECONDS)
     elif args.outro_seconds is not None:
         outro_seconds = args.outro_seconds
     else:
@@ -95,14 +111,14 @@ def _render_clip(source: download.SourceVideo, start: float, length: float,
     print(f"Rendering -> {out_path}")
     print(f"  outro card: {outro_seconds}s ({speaking} stick figure)")
     render.build(
-        source=source,
+        source=render_source,
         caption_text=hook_text,
         commentary=commentary,
         out_path=out_path,
         font_path=font_path,
         logo=logo_path,
-        clip_start=start,
-        clip_length=length,
+        clip_start=clip_start,
+        clip_length=clip_length,
         outro_seconds=outro_seconds,
         footer=args.footer,
         voice=voice_path,
@@ -122,20 +138,21 @@ def main(argv: list[str] | None = None) -> int:
                         choices=["auto", *caption.STRATEGIES],
                         help="hook strategy; 'auto' prompts you to pick")
     parser.add_argument("--clips", type=int, default=config.DEFAULT_CLIP_COUNT,
-                        help="number of clips to cut from different parts "
-                             f"of the video (default {config.DEFAULT_CLIP_COUNT})")
+                        help="number of clips to cut, taken from the best "
+                             f"moments in the video (default "
+                             f"{config.DEFAULT_CLIP_COUNT})")
     parser.add_argument("--outro-seconds", type=int, default=None,
                         help="duration of the commentary outro card "
                              "(default: scaled to the commentary word count)")
     parser.add_argument("--max-seconds", type=float, default=None,
                         help="fixed clip length in seconds "
-                             f"(default: each clip a random "
+                             f"(default: chosen per moment within "
                              f"{config.MIN_CLIP_SECONDS:g}-"
                              f"{config.MAX_CLIP_SECONDS:g}s)")
     parser.add_argument("--model", default=config.DEFAULT_MODEL,
                         help="Anthropic model for caption generation")
     parser.add_argument("--font", default=None,
-                        help="path to a .ttf/.ttc font (defaults to a system font)")
+                        help="path to a .ttf/.ttc font (defaults to bundled Roboto Bold)")
     parser.add_argument("--footer", default=None,
                         help="optional handle/footer text on the outro card")
     parser.add_argument("--no-voice", action="store_true",
@@ -149,6 +166,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        # reseed from fresh OS entropy so every run picks different random
+        # 5-minute windows / clip lengths — runs never repeat the same output
+        random.seed()
         _require_tools()
         config.get_api_key()  # fail fast before downloading
         font_path = config.resolve_font(args.font)
@@ -160,16 +180,25 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(f"logo not found: {logo_path}")
 
         print(f"Downloading: {args.url}")
-        source = download.download(args.url)
+        source = download.download(args.url, clips=args.clips)
         print(f"  title: {source.title}")
         print(f"  duration: {source.duration:g}s")
-        print(f"  transcript: "
-              f"{'found' if source.has_transcript else 'none (using metadata only)'}")
 
-        segments = config.plan_segments(source.duration, count=args.clips,
-                                        length=args.max_seconds)
-        print(f"Generating {len(segments)} clip(s) from different parts "
-              f"of the video.")
+        print("Transcribing audio with Whisper ...")
+        try:
+            cues = transcribe.transcribe_video(source.path)
+        except Exception as exc:  # noqa: BLE001 - degrade to yt-dlp subtitles
+            print(f"  warning: transcription failed ({exc})", file=sys.stderr)
+            cues = []
+        if cues:
+            source.cues = cues  # the Whisper transcript supersedes yt-dlp subs
+        print(f"  transcript: {len(source.cues)} line(s)"
+              f"{'' if source.cues else ' (none - metadata only)'}")
+
+        print(f"Finding the {args.clips} best moment(s) to clip ...")
+        segments = caption.find_moments(source, count=args.clips,
+                                        length=args.max_seconds,
+                                        model=args.model)
 
         outputs = [
             _render_clip(source, start, length, i, args, font_path, logo_path)

@@ -11,11 +11,22 @@ OUTPUT_DIR = ROOT / "output"
 # Caption generation
 DEFAULT_MODEL = "claude-opus-4-7"
 
+# Local Whisper model used to transcribe the video for moment-finding and
+# caption context. "base" balances accuracy against speed; downloaded on first
+# use.
+WHISPER_MODEL = "base"
+
+# Videos longer than this (seconds) are not transcribed whole: a minimal set of
+# random, non-overlapping windows of this length is sampled instead, so only a
+# slice of a long video is ever transcribed and sent on to Claude.
+INPUT_WINDOW_SECONDS = 300
+
 # ElevenLabs text-to-speech: the outro narration spoken by the stick figure.
-# "George" is a default voice usable on free plans; "library" voices (e.g.
-# Rachel) require a paid plan. Override the voice with ELEVENLABS_VOICE_ID.
+# "Liam" is a default voice (a young, articulate social-media creator delivery)
+# usable on free plans; "library" voices require a paid plan. Override the
+# voice with ELEVENLABS_VOICE_ID.
 ELEVENLABS_MODEL = "eleven_multilingual_v2"
-DEFAULT_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb"  # ElevenLabs default voice "George"
+DEFAULT_VOICE_ID = "TX3LPaxmHKxFdv7VOQHJ"  # ElevenLabs default voice "Liam"
 
 # Render
 WIDTH = 1080
@@ -25,24 +36,34 @@ CAPTION_Y = 230          # top safe-zone offset for the hook caption
 LOGO_HEIGHT = 96         # sponsor logo height in px
 LOGO_BOTTOM_MARGIN = 130
 
-# Source clip length: randomized per run within this range (seconds).
-MIN_CLIP_SECONDS = 7
-MAX_CLIP_SECONDS = 15
+# Source clip length, in seconds. Kept short so clip + outro stays under ~20s
+# total — short videos loop and replay, which lifts completion and watch-time.
+MIN_CLIP_SECONDS = 6
+MAX_CLIP_SECONDS = 11
 
 # Outro card: duration is derived from the commentary's word count so the
 # text stays on screen long enough to read, then clamped to this range.
+# The commentary is intentionally a single short thought, spoken in 5-8s, so
+# the outro stays under ~9s and the whole clip stays under ~20s.
 OUTRO_WORDS_PER_SECOND = 2.5   # comfortable on-screen reading pace (~150 wpm)
 OUTRO_PADDING_SECONDS = 1.5    # extra time to begin and finish reading
-OUTRO_MIN_SECONDS = 4
-OUTRO_MAX_SECONDS = 14
+OUTRO_MIN_SECONDS = 5
+OUTRO_MAX_SECONDS = 9
+# When narrated, the outro holds its final, fully-revealed card for this long
+# after the speech ends — a clean held frame so the loop point reads cleanly.
+OUTRO_HOLD_SECONDS = 1
 
 # When narrated, the commentary is revealed a few words at a time in sync with
 # the speech rather than shown all at once.
 OUTRO_REVEAL_MAX_WORDS = 3     # words shown on screen at a time
 OUTRO_REVEAL_FONT_SIZE = 104   # larger type, since only a few words are shown
 
+# Outro card: rasterized width of the talking-head character, which sits on a
+# light panel anchored in the bottom-right corner of the frame.
+OUTRO_FIGURE_WIDTH = int(WIDTH * 0.80)
 
-DEFAULT_CLIP_COUNT = 3   # clips cut from different parts of each source video
+
+DEFAULT_CLIP_COUNT = 1   # clips cut from different parts of each source video
 
 
 def random_clip_seconds() -> float:
@@ -80,8 +101,10 @@ def outro_seconds_for(text: str) -> int:
     seconds = words / OUTRO_WORDS_PER_SECOND + OUTRO_PADDING_SECONDS
     return int(max(OUTRO_MIN_SECONDS, min(OUTRO_MAX_SECONDS, round(seconds))))
 
-# Fonts (macOS defaults; override with --font)
-DEFAULT_FONT = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
+# Fonts. Roboto Bold is bundled in assets/ so every clip uses the same
+# typeface regardless of host machine; override with --font.
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+DEFAULT_FONT = str(ASSETS_DIR / "Roboto-Bold.ttf")
 FALLBACK_FONT = "/System/Library/Fonts/Helvetica.ttc"
 
 _ENV_LOADED = False

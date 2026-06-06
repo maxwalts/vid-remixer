@@ -1,8 +1,8 @@
 # vid-remixer
 
 A Python CLI that turns a source video into vertical (9:16) clips designed to
-drive comments and interaction: it downloads the video, cuts several short clips
-from different parts of it, has Claude write engagement-hook caption options plus
+drive comments and interaction: it downloads the video, transcribes it, picks
+its strongest moments, has Claude write engagement-hook caption options plus
 a block of *additive commentary* for each, you pick one, and ffmpeg renders the
 finished clips — caption at the top, optional sponsor logo at the bottom, and a
 commentary outro card appended.
@@ -10,18 +10,24 @@ commentary outro card appended.
 ## How it works
 
 ```
-URL → yt-dlp download → pick 3 random segments → for each:
-    Claude (hooks + commentary) → you pick → ElevenLabs TTS → ffmpeg render
-    → output/*.mp4
+URL → yt-dlp download → Whisper transcript → Claude picks the best moments
+    → for each: Claude (hooks + commentary) → you pick → ElevenLabs TTS
+    → ffmpeg render → output/*.mp4
 ```
 
-Each run produces **3 clips cut from different parts of the source video**
-(change the count with `--clips`). The video is split into equal spans and one
-randomly placed window is taken from each, so the clips are spread out rather
-than always starting at the beginning. Every clip is a **random 7–15 seconds**
-long (fix the length with `--max-seconds`). The transcript fed to Claude is
-sliced to each clip's window, so its caption and commentary describe only the
-portion that actually plays.
+The video is transcribed locally with Whisper, then Claude scores that
+transcript and **picks the most gripping moments** — the surprising, charged,
+quotable spans — instead of cutting random windows. Set how many clips to cut
+with `--clips`; if there is no transcript it falls back to evenly-spread random
+windows. Every clip is **6–11 seconds** long (fix it
+with `--max-seconds`), and the commentary outro is a single short thought
+(spoken in 5–8 seconds), so the whole clip stays **under ~20 seconds** — short
+enough to loop and rack up replays.
+
+Videos longer than **5 minutes** are never downloaded whole: only a few random,
+non-overlapping 5-minute windows (one per requested clip) are fetched with
+yt-dlp's `--download-sections` and stitched together, so a long source — a
+57-minute Twitch VOD, say — doesn't trigger a huge, slow download.
 
 Four hook strategies are generated for every clip:
 
@@ -43,12 +49,15 @@ the card duration falls back to the commentary's estimated reading time
 (`--outro-seconds`).
 
 > **ElevenLabs note:** free plans can only use *default* voices via the API, not
-> *library* voices. The default (`George`) works on free plans; set
+> *library* voices. The default (`Liam`) works on free plans; set
 > `ELEVENLABS_VOICE_ID` in `.env` to pick another.
 
 ## Setup
 
 Requires `yt-dlp` and `ffmpeg` on your PATH (both installed via Homebrew here).
+The `cairosvg` dependency (used to render the outro commentary character) needs
+the system Cairo library — `brew install cairo` on macOS. The first run also
+downloads a local Whisper model (~150 MB) used to transcribe each clip.
 
 ```sh
 python3 -m venv .venv
